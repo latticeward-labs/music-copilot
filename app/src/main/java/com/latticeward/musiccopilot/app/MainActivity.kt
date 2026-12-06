@@ -414,6 +414,18 @@ class MainActivity : ComponentActivity() {
         (application as MusicCopilotApplication).bindings.onUiStarted()
     }
 
+    override fun onDestroy() {
+        // P08: finishing a UI task without the accepted Driving Exit/Back
+        // must not leave an app-process ticket that a later fresh Activity
+        // could mistake for its own Driving session. Rotation retains it.
+        // Android does NOT guarantee onDestroy on process kill: UNKNOWN.
+        if (isFinishing && !isChangingConfigurations) {
+            (application as MusicCopilotApplication).bindings
+                .recordDrivingSystemInvalidation()
+        }
+        super.onDestroy()
+    }
+
     override fun onStop() {
         super.onStop()
         // Do not keep the microphone recording after the app leaves the
@@ -546,6 +558,12 @@ class MainActivity : ComponentActivity() {
                 preferencesRepository = bindings.preferencesRepository,
                 remoteSpeechDecision = bindings.remoteSpeechDecision(),
                 onRevokeCloudSpeechConsent = bindings::revokeCloudSpeechConsent,
+                onRevokeCloudSpeechConsentWithResult =
+                    bindings::revokeCloudSpeechConsentWithResult,
+                // P12: explicit, category-scoped user confirmation only.
+                shortHistoryAvailability = bindings.shortHistoryAvailability,
+                onClearSelectedAppData = bindings::clearSelectedAppData,
+                onRevokeDiagnosticsConsent = bindings::revokeDiagnosticsConsentWithResult,
                 bluetoothConnectGranted = btGranted,
                 selectedBluetoothConnection = bindings.selectedBluetoothConnection,
                 onRequestBluetoothConnectPermission = ::onRequestBluetoothConnectPermission,
@@ -586,6 +604,14 @@ class MainActivity : ComponentActivity() {
                 onDrivingMicPermissionTap = ::onDrivingMicPermissionTap,
                 onDrivingMicPermissionContinue = ::onDrivingMicPermissionContinue,
                 onDrivingMicPermissionDismiss = ::onDrivingMicPermissionDismiss,
+                onDrivingModeEntered = bindings::recordAcceptedDrivingEntry,
+                onDrivingModeExplicitlyExited = bindings::recordExplicitDrivingExit,
+                onDrivingModeSystemInvalidated = bindings::recordDrivingSystemInvalidation,
+                onTerminalVoiceLabelDrawn = bindings::recordVisibleTerminalVoiceLabel,
+                onManualCommandAckLatency = bindings::recordVisibleManualAckLatency,
+                onArmVoiceManualCorrection = bindings::armExplicitManualCorrection,
+                onVerifiedManualCorrection = bindings::recordVerifiedManualCorrection,
+                onAbandonManualCorrection = bindings::abandonManualCorrection,
                 onFirstUseComplete = {
                     onPracticeManualOnly()
                     bindings.onForeground()

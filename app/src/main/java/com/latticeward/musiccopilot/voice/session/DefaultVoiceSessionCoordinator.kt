@@ -21,6 +21,8 @@ import com.latticeward.musiccopilot.voice.api.VoiceCancelReason
 import com.latticeward.musiccopilot.voice.api.VoiceOrigin
 import com.latticeward.musiccopilot.voice.api.VoiceSessionCoordinator
 import com.latticeward.musiccopilot.voice.api.VoiceSessionState
+import com.latticeward.musiccopilot.voice.api.SpeechEndpointEvidence
+import com.latticeward.musiccopilot.voice.api.SpeechEndpointQuality
 import com.latticeward.musiccopilot.voice.api.VoiceConfirmationOption
 import com.latticeward.musiccopilot.voice.intent.ArtistDecisionPolicy
 import com.latticeward.musiccopilot.voice.intent.ArtistResolver
@@ -38,6 +40,7 @@ import com.latticeward.musiccopilot.voice.policy.VoicePolicy
 import com.latticeward.musiccopilot.quality.api.ConfidenceBucket
 import com.latticeward.musiccopilot.quality.api.TelemetryEvent
 import com.latticeward.musiccopilot.quality.api.VoiceDiagnosticIntent
+import com.latticeward.musiccopilot.quality.api.LatencyBucket
 import com.latticeward.musiccopilot.quality.api.VoiceDiagnosticResult
 import com.latticeward.musiccopilot.quality.privacy.VoiceIntentDiagnosticPolicy
 import com.latticeward.musiccopilot.voice.feedback.VoiceFeedbackCatalog
@@ -84,6 +87,18 @@ class DefaultVoiceSessionCoordinator(
     // P11: optional and strictly typed. No analytics provider is installed.
     // Observers receive only coarse outcomes, never local media identities.
     private val tryRecordVoiceOutcome: (TelemetryEvent.VoiceIntentOutcome) -> Unit = {},
+    // Issue #12 P06: ONLY eight external schema families, never the #11
+    // ninth internal diagnostic. Production callback only trySend's to
+    // a bounded off-Voice nonblocking Quality channel.
+    private val tryRecordApprovedVoiceEvent: (TelemetryEvent) -> Unit = {},
+    // P08: acknowledgement-only, source-owned Driving command count.
+    // No user/session/media identity or Quality storage crosses this seam.
+    private val onAcknowledgedDrivingCommand: (VoiceOrigin) -> Unit = {},
+    // P10: same-origin monotonic callback supplies only transient proxy
+    // endpoint->FIRST-DRAW latency; the default JVM clock is NOT mixed
+    // with the Android provider's production elapsedRealtime clock.
+    private val elapsedRealtimeNanos: () -> Long = System::nanoTime,
+    private val onTerminalDrawLatencyProxy: (SpeechEndpointQuality?, Long?) -> Unit = { _, _ -> },
 ) : VoiceSessionCoordinator, AutoCloseable {
     init { requireNotNull(ownerScope.coroutineContext[Job]) { "Voice needs a parent Job" } }
     private val mutableState = MutableStateFlow<VoiceSessionState>(VoiceSessionState.Idle)
@@ -111,6 +126,17 @@ class DefaultVoiceSessionCoordinator(
     private var diagnosticClaimed = false
     private var diagnosticConfidence: ConfidenceBucket? = null
     private var attemptStartNanos = 0L
+    // Issue #12 P06: one accepted mapping and terminal outcome per owned
+    // attempt. These are only ephemeral, in-process, and reset on Retry.
+    // No transcript, artist name, stable identifier or media path is kept.
+    private var telemetryIntent: RestrictedIntent? = null
+    private var telemetryConfidence: ConfidenceBucket? = null
+    private var telemetryDetectedClaimed = false
+    private var telemetryTerminalClaimed = false
+    // P10: process-only current-generation endpoint signal and terminal
+    // first-draw claim; NEVER stored, logged or exported as an event field.
+    private var speechEndpointSignal: SpeechEndpointEvidence? = null
+    private var terminalFirstDrawClaimed = false
     // P09: one optional clarification sentence for an artist choice, kept
     // separate from the subsequent ACK-driven terminal response.
     private var artistPromptClaimed = false
@@ -129,6 +155,25 @@ class DefaultVoiceSessionCoordinator(
 
     internal val activeGenerationJob: Job?
         get() = synchronized(gate) { childJob }
+
+    /**
+     * P06: optional, read-only coarse intent for EXPLICIT user-initiated
+     * manual correction. Only a terminal state from the same origin and
+     * session is eligible. No transcript, artist, receipt or session ID
+     * crosses this boundary. Caller must still wait for actual manual ACK.
+     */
+    fun acceptedTerminalIntentForCorrection(origin: VoiceOrigin): VoiceDiagnosticIntent? =
+        synchronized(gate) {
+            val terminal = when (val state = mutableState.value) {
+                is VoiceSessionState.Executed ->
+                    state.origin == origin && state.sessionId == currentId
+                is VoiceSessionState.Failed ->
+                    state.origin == origin && state.sessionId == currentId
+                else -> false
+            }
+            if (!terminal) null
+            else telemetryIntent?.name?.let { VoiceDiagnosticIntent.valueOf(it) }
+        }
 
     /**
      * P10: one active generation is exclusive even before Compose collects its
@@ -169,6 +214,12 @@ class DefaultVoiceSessionCoordinator(
         diagnosticClaimed = false
         diagnosticConfidence = null
         attemptStartNanos = System.nanoTime()
+        telemetryIntent = null
+        telemetryConfidence = null
+        telemetryDetectedClaimed = false
+        telemetryTerminalClaimed = false
+        speechEndpointSignal = null
+        terminalFirstDrawClaimed = false
         artistPromptClaimed = false
         artistPromptJob?.cancel()
         artistPromptJob = null
@@ -211,7 +262,20 @@ class DefaultVoiceSessionCoordinator(
             val recognition = try {
                 withTimeoutOrNull(VoicePolicy.LISTEN_TIMEOUT_MS) {
                     stt.recognize(
-                        SpeechRecognitionRequest(id, "en-US", VoicePolicy.LISTEN_TIMEOUT_MS)
+                        SpeechRecognitionRequest(
+                            id, "en-US", VoicePolicy.LISTEN_TIMEOUT_MS,
+                            onEndpointSignal = { evidence ->
+                                // Only this exact generation can claim the
+                                // provider's endpoint signal. Signal does NOT
+                                // mean last physical speech sample.
+                                synchronized(gate) {
+                                    if (isCurrentAndAuthorizedLocked(id, generation, number) &&
+                                        speechEndpointSignal == null &&
+                                        evidence.elapsedRealtimeNanos > 0L
+                                    ) speechEndpointSignal = evidence
+                                }
+                            },
+                        )
                     )
                 }
             } catch (cancelled: CancellationException) {
@@ -287,6 +351,11 @@ class DefaultVoiceSessionCoordinator(
                                 return
                             }
                             if (!claimDispatch(id, origin, number, generation)) return
+                            // Mapping is accepted only AFTER the normal
+                            // service-dispatch admission; neither a guessed
+                            // keyword nor stale generation is an intent.
+                            if (!noteAcceptedIntent(id, generation, number,
+                                    decision.intent, recognition.value.providerConfidence)) return
                             if (!isCurrent(id, generation, number)) return
                             val acknowledged = try {
                                 dispatcher.execute(decision.intent, id, number)
@@ -389,6 +458,8 @@ class DefaultVoiceSessionCoordinator(
             is AppResult.Success -> when (val value = outcome.value) {
                 is PlayArtistDecision.Direct -> {
                     if (!claimDispatch(id, origin, number, generation)) return
+                    if (!noteAcceptedIntent(id, generation, number,
+                            RestrictedIntent.PLAY_ARTIST, providerConfidence)) return
                     if (!isCurrent(id, generation, number)) return
                     val claim = PlayArtistDispatchClaim.fromDirect(value, id, number)
                     if (claim == null) {
@@ -439,6 +510,8 @@ class DefaultVoiceSessionCoordinator(
                 }
                 is PlayArtistDecision.Ambiguous -> {
                     if (publishArtistConfirmation(id, origin, number, generation, value)) {
+                        noteAcceptedIntent(id, generation, number,
+                            RestrictedIntent.PLAY_ARTIST, providerConfidence)
                         // This is a prompt, NOT a successful playback response.
                         // Do not hold up P08 option buttons awaiting optional TTS.
                         queueArtistClarification(id, origin, number, generation)
@@ -534,6 +607,8 @@ class DefaultVoiceSessionCoordinator(
         if (!isCurrentAndAuthorizedLocked(id, generation, number)) return@synchronized false
         artistIntentObserved = true
         diagnosticConfidence = VoiceIntentDiagnosticPolicy.confidence(providerConfidence)
+        telemetryIntent = RestrictedIntent.PLAY_ARTIST
+        telemetryConfidence = diagnosticConfidence
         true
     }
 
@@ -682,6 +757,9 @@ class DefaultVoiceSessionCoordinator(
                 RecoveryAction.ManualFallback),
             canRetry = false,
         )
+        // P06: one terminal failure only for the active artist generation.
+        // A successful/failed confirmation tap is not a Media3 ACK.
+        recordTerminalFailureLocked(code)
         // P11: even Neither/timeout/invalid-index have one sanitized outcome,
         // but no artist name, token or user choice is persisted.
         queueArtistOutcomeLocked(pending.snapshot.sessionId, pending.generation,
@@ -726,6 +804,96 @@ class DefaultVoiceSessionCoordinator(
         true
     }
 
+    /**
+     * Source-only P06 event seam; the caller owns the Voice gate. The
+     * production callback performs only a consent check and a bounded
+     * nonblocking trySend. Provider/sink work is never awaited here.
+     */
+    private fun dispatchApprovedVoiceEvent(event: TelemetryEvent) {
+        try { tryRecordApprovedVoiceEvent(event) } catch (_: Exception) {
+            // Quality must not mutate Speech/Media3 or surface private errors.
+        }
+    }
+
+    /**
+     * Issue #12 P10: called only after a current, terminal Voice label
+     * actually participated in the Player/Driving Compose draw. No
+     * optimistic state-publication, TTS-dispatch or Media3 ACK timestamp
+     * may masquerade as visible feedback. This is still a FIRST-DRAW
+     * proxy pending physical display QA, not guaranteed human perception.
+     *
+     * The SpeechEndpoint signal is intentionally NOT physical speech-end;
+     * Silero's configured 550ms silence makes its callback late. Hence
+     * this measurement NEVER flows to the strict verified PRD P95 bucket.
+     */
+    fun onTerminalLabelDrawn(visible: VoiceSessionState) {
+        val report = synchronized(gate) {
+            if (terminalFirstDrawClaimed || visible != mutableState.value ||
+                visible !is VoiceSessionState.Executed &&
+                visible !is VoiceSessionState.Failed
+            ) return@synchronized null
+            val id = when (visible) {
+                is VoiceSessionState.Executed -> visible.sessionId
+                is VoiceSessionState.Failed -> visible.sessionId
+                else -> return@synchronized null
+            }
+            if (currentId != id || currentOrigin == null || closed)
+                return@synchronized null
+            terminalFirstDrawClaimed = true
+            val endpoint = speechEndpointSignal
+            val now = runCatching { elapsedRealtimeNanos() }.getOrNull()
+            val ms = if (endpoint != null && now != null &&
+                now >= endpoint.elapsedRealtimeNanos && endpoint.elapsedRealtimeNanos > 0L
+            ) (now - endpoint.elapsedRealtimeNanos) / 1_000_000L else null
+            (endpoint?.quality to ms)
+        } ?: return
+        try { onTerminalDrawLatencyProxy(report.first, report.second) }
+        catch (_: Exception) { /* optional Quality cannot change the UI */ }
+    }
+
+    /** Caller holds the same lock; elapsed duration stays transient. */
+    private fun currentLatencyBucketLocked(): LatencyBucket? {
+        val elapsed = System.nanoTime() - attemptStartNanos
+        return VoiceIntentDiagnosticPolicy.latency(
+            elapsed.takeIf { it >= 0L }?.div(1_000_000L)
+        )
+    }
+
+    /**
+     * Single accepted deterministic mapping, after the existing dispatch/
+     * confirmation gate. Unknown provider confidence is NOT High: the
+     * required nonnullable confidence means omit this specific event.
+     * Other outcome events remain independently truthful.
+     */
+    private fun noteAcceptedIntent(
+        id: VoiceSessionId, generation: Job, number: Int,
+        kind: RestrictedIntent, confidence: Double?,
+    ): Boolean = synchronized(gate) {
+        if (!isCurrentAndAuthorizedLocked(id, generation, number) ||
+            mutableState.value !is VoiceSessionState.Processing &&
+            mutableState.value !is VoiceSessionState.Confirming
+        ) return@synchronized false
+        if (telemetryIntent != null && telemetryIntent != kind) return@synchronized false
+        telemetryIntent = kind
+        telemetryConfidence = VoiceIntentDiagnosticPolicy.confidence(confidence)
+        if (!telemetryDetectedClaimed) {
+            telemetryDetectedClaimed = true
+            telemetryConfidence?.let {
+                dispatchApprovedVoiceEvent(TelemetryEvent.IntentDetected(kind.name, it))
+            }
+        }
+        true
+    }
+
+    /** Caller owns gate; exactly one Failed transition per attempt. */
+    private fun recordTerminalFailureLocked(code: String) {
+        if (telemetryTerminalClaimed) return
+        telemetryTerminalClaimed = true
+        dispatchApprovedVoiceEvent(TelemetryEvent.IntentFailed(
+            telemetryIntent?.name, code, telemetryConfidence, currentLatencyBucketLocked()
+        ))
+    }
+
     private fun claimDispatch(
         id: VoiceSessionId, origin: VoiceOrigin, number: Int, generation: Job,
     ): Boolean = synchronized(gate) {
@@ -746,7 +914,24 @@ class DefaultVoiceSessionCoordinator(
         if (!isCurrentAndAuthorizedLocked(id, generation, number) || !dispatchClaimed ||
             !VoiceTransitionPolicy.mayComplete(mutableState.value, id, origin, number)
         ) return@synchronized false
+        // Caller reached here only on a validated PlaybackGateway ACK.
+        // Never count STT recognition, an artist option, a pending command,
+        // a late ACK or a TTS utterance as successful command execution.
         mutableState.value = VoiceSessionState.Executed(id, origin)
+        // The same current-generation ACK is the sole source for the
+        // Driving count. P08 owner will reject Player origin, absent
+        // consent and inactive sessions. No new Media3 player/worker.
+        if (origin == VoiceOrigin.Driving) {
+            try { onAcknowledgedDrivingCommand(origin) }
+            catch (_: Exception) { /* optional diagnostics only */ }
+        }
+        if (!telemetryTerminalClaimed) {
+            telemetryTerminalClaimed = true
+            val kind = telemetryIntent
+            val bucket = currentLatencyBucketLocked()
+            if (kind != null && bucket != null)
+                dispatchApprovedVoiceEvent(TelemetryEvent.CommandExecuted(kind.name, bucket))
+        }
         true
     }
 
@@ -781,6 +966,7 @@ class DefaultVoiceSessionCoordinator(
                     VoiceTransitionPolicy.canOfferRetry(number, code),
             ).also {
                 mutableState.value = it
+                recordTerminalFailureLocked(code)
                 queueArtistOutcomeLocked(id, generation, number,
                     VoiceIntentDiagnosticPolicy.fromArtistError(code))
             }
@@ -1070,6 +1256,8 @@ class DefaultVoiceSessionCoordinator(
         val job = childJob
         childJob = null
         mutableState.value = VoiceSessionState.Idle
+        speechEndpointSignal = null
+        terminalFirstDrawClaimed = false
         job?.cancel()
         if (id != null) {
             runCatching { stt.cancel(id) }

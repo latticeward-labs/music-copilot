@@ -3,6 +3,8 @@ package com.latticeward.musiccopilot.app.di
 import android.content.Context
 import com.latticeward.musiccopilot.BuildConfig
 import com.latticeward.musiccopilot.quality.api.TelemetryEvent
+import com.latticeward.musiccopilot.voice.api.VoiceOrigin
+import com.latticeward.musiccopilot.voice.api.SpeechEndpointQuality
 import com.latticeward.musiccopilot.core.dispatchers.DispatcherProvider
 import com.latticeward.musiccopilot.data.api.LibraryRepository
 import com.latticeward.musiccopilot.playback.api.PlaybackGateway
@@ -11,7 +13,7 @@ import com.latticeward.musiccopilot.playback.api.UnavailableVoiceDuckingPort
 import com.latticeward.musiccopilot.voice.android.AndroidOfflineTextToSpeechEngine
 import com.latticeward.musiccopilot.voice.android.AndroidVoiceFeedbackCatalog
 import com.latticeward.musiccopilot.voice.feedback.EnglishVoiceFeedbackCatalog
-import com.latticeward.musiccopilot.voice.android.MoonshineSileroSpeechToTextEngine
+import com.latticeward.musiccopilot.voice.android.TinyAsrSileroSpeechToTextEngine
 import com.latticeward.musiccopilot.voice.android.UnavailableSpeechToTextEngine
 import com.latticeward.musiccopilot.voice.android.UnavailableTextToSpeechEngine
 import com.latticeward.musiccopilot.voice.api.SpeechToTextEngine
@@ -22,14 +24,14 @@ import com.latticeward.musiccopilot.voice.intent.RestrictedVoiceIntentMapper
 import kotlinx.coroutines.CoroutineScope
 
 /**
- * Production selects ONLY bundled local Moonshine + Silero, otherwise fail
+ * Production selects ONLY bundled local TinyASR English + Silero, otherwise fail
  * closed to manual. Tests with no Context retain synthetic disabled providers.
  * No remote provider registration, cloud key, streaming, or network fallback.
  */
 internal object VoiceBindings {
     fun speechToText(context: Context?, dispatchers: DispatcherProvider): SpeechToTextEngine =
         if (context == null) UnavailableSpeechToTextEngine()
-        else MoonshineSileroSpeechToTextEngine(context, dispatchers)
+        else TinyAsrSileroSpeechToTextEngine(context, dispatchers)
 
     fun textToSpeech(context: Context?): TextToSpeechEngine =
         if (context == null) UnavailableTextToSpeechEngine()
@@ -50,6 +52,9 @@ internal object VoiceBindings {
         canBeginSession: () -> Boolean = { true },
         artistLibrary: LibraryRepository? = null,
         tryRecordVoiceOutcome: (TelemetryEvent.VoiceIntentOutcome) -> Unit = {},
+        tryRecordApprovedVoiceEvent: (TelemetryEvent) -> Unit = {},
+        onAcknowledgedDrivingCommand: (VoiceOrigin) -> Unit = {},
+        onTerminalDrawLatencyProxy: (SpeechEndpointQuality?, Long?) -> Unit = { _, _ -> },
     ): DefaultVoiceSessionCoordinator = DefaultVoiceSessionCoordinator(
         scope, stt, tts, playback = playback,
         intentMapper = RestrictedVoiceIntentMapper(
@@ -67,5 +72,12 @@ internal object VoiceBindings {
         artistLibrary = if (enabled) artistLibrary else null,
         artistAdmission = artistDecisionPolicy(),
         tryRecordVoiceOutcome = tryRecordVoiceOutcome,
+        tryRecordApprovedVoiceEvent = tryRecordApprovedVoiceEvent,
+        onAcknowledgedDrivingCommand = onAcknowledgedDrivingCommand,
+        // Same source clock as Android STT's onEndpointSignal.
+        elapsedRealtimeNanos = {
+            android.os.SystemClock.elapsedRealtimeNanos()
+        },
+        onTerminalDrawLatencyProxy = onTerminalDrawLatencyProxy,
     )
 }

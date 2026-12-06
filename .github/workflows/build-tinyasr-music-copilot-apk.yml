@@ -1,0 +1,99 @@
+name: Music Copilot TinyASR English - APK ONLY
+on:
+  push:
+    branches:
+      - fix/tinyasr-english-only-apk
+    paths:
+      - ".github/workflows/build-tinyasr-music-copilot-apk.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  assemble:
+    name: Assemble owner ARM64 debug APK (no tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
+      - name: Install Android SDK and NDK
+        run: sdkmanager --install "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
+      - name: Prepare unchanged production Silero endpoint runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets app/libs
+          rm -rf app/src/main/assets/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27
+          curl --fail --location --retry 4 --retry-delay 5 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
+            -o app/src/main/assets/silero_vad.onnx
+          curl --fail --location --retry 4 --retry-delay 5 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.0/sherpa-onnx-2.0.0.aar" \
+            -o app/libs/sherpa-onnx-2.0.0.aar
+          echo "f0f8716982d27cb4ce695e3934018b1342d9d3d6fdb6ef1f1658fe8bad50b4fc  app/libs/sherpa-onnx-2.0.0.aar" | sha256sum -c -
+      - name: Fetch pinned upstream and embed model files
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream="$RUNNER_TEMP/tinyasr"
+          revision=70dc7786290e6481693242ab9f296b6e446576e1
+          git init "$upstream"
+          git -C "$upstream" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$upstream" config remote.origin.promisor true
+          git -C "$upstream" config remote.origin.partialclonefilter blob:none
+          git -C "$upstream" sparse-checkout init --no-cone
+          git -C "$upstream" sparse-checkout set --no-cone '/Cargo.toml' '/Cargo.lock' '/LICENSE' '/src/' '/include/' '/models/en-ru-uk.tzf*' '/models/silero_vad.onnx*'
+          git -C "$upstream" fetch --filter=blob:none --depth=1 origin "$revision"
+          git -C "$upstream" checkout --detach FETCH_HEAD
+          assets="$GITHUB_WORKSPACE/app/src/main/assets/tinyasr"
+          mkdir -p "$assets"
+          for name in en-ru-uk.tzf silero_vad.onnx; do
+            if [ -f "$upstream/models/$name.gz" ]; then
+              gzip -dc "$upstream/models/$name.gz" > "$assets/$name"
+            else
+              cp "$upstream/models/$name" "$assets/$name"
+            fi
+          done
+          cp "$upstream/LICENSE" "$assets/TinyASR-LICENSE.txt"
+      - name: Cross-compile upstream Rust library and JNI bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-linux-android --toolchain stable
+          upstream="$RUNNER_TEMP/tinyasr"
+          toolchain="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android29-clang"
+          cargo +stable build --manifest-path "$upstream/Cargo.toml" --target aarch64-linux-android --release --features c-api
+          out="$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$out"
+          "$toolchain/aarch64-linux-android29-clang" -shared -fPIC -O3 -Wl,--no-undefined -Wl,-z,max-page-size=16384 \
+            -I "$upstream/include" "$GITHUB_WORKSPACE/app/native/tinyasr/bridge.c" \
+            "$upstream/target/aarch64-linux-android/release/libtinyasr.a" \
+            -ldl -llog -lm -latomic -o "$out/libtinyasrprobe.so"
+      - name: Assemble debug APK only
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --console=plain -Pissue10QaArm64Only=true :app:assembleDebug
+          mkdir -p apk-out
+          cp app/build/outputs/apk/debug/app-debug.apk apk-out/Music-Copilot-TinyASR-English-debug-arm64.apk
+          echo "$GITHUB_SHA" > apk-out/SOURCE_COMMIT.txt
+          sha256sum apk-out/Music-Copilot-TinyASR-English-debug-arm64.apk > apk-out/APK_SHA256SUM.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Music-Copilot-TinyASR-English-APK
+          path: apk-out/
+          if-no-files-found: error
+          retention-days: 30

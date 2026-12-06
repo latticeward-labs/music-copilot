@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -58,6 +59,12 @@ fun VoiceSessionPanel(
     onPermissionCancel: () -> Unit,
     onVoiceCancel: () -> Unit,
     onVoiceRetry: () -> Unit,
+    // P06: explicit user decision only, never a background/automatic
+    // correction. A later service ACK is still required for telemetry.
+    onCorrectManually: (() -> Unit)? = null,
+    // P10: first terminal heading DRAW only. Coordinator claims one valid
+    // attempt; Compose must not invent a success from Processing/Confirming.
+    onTerminalLabelDrawn: ((VoiceSessionState) -> Unit)? = null,
     // Nullable rather than no-op: when a caller has not wired P08, the
     // choices remain visibly disabled instead of pretending to do something.
     onConfirm: ((VoiceCandidateToken, Int) -> Unit)? = null,
@@ -134,6 +141,13 @@ fun VoiceSessionPanel(
         Text(
             text = headingText,
             modifier = Modifier.fillMaxWidth()
+                .drawWithContent {
+                    drawContent()
+                    if ((state is VoiceSessionState.Executed ||
+                            state is VoiceSessionState.Failed) &&
+                        onTerminalLabelDrawn != null
+                    ) onTerminalLabelDrawn(state)
+                }
                 .focusRequester(focusRequester)
                 .focusable()
                 .semantics {
@@ -151,6 +165,17 @@ fun VoiceSessionPanel(
             style = MusicTextStyles.bodyMedium,
             textAlign = alignment,
         )
+        // P12: just-in-time privacy disclosure BEFORE the Android
+        // microphone dialog. No diagnostics opt-in is inferred from Mic.
+        if (projected.status == VoiceOverlayStatus.PermissionRationale) {
+            Text(
+                text = stringResource(R.string.i12_privacy_microphone_jit),
+                modifier = Modifier.fillMaxWidth(),
+                color = MusicColors.textSecondary,
+                style = MusicTextStyles.bodyMedium,
+                textAlign = alignment,
+            )
+        }
         if (projected.status == VoiceOverlayStatus.ConfirmationRequired &&
             confirming != null
         ) {
@@ -216,6 +241,18 @@ fun VoiceSessionPanel(
                     .then(voiceActionFocusOutline())
                     .semantics { contentDescription = label },
             ) { Text(stringResource(R.string.i9_voice_retry)) }
+        }
+        if ((state is VoiceSessionState.Executed ||
+                state is VoiceSessionState.Failed) && onCorrectManually != null
+        ) {
+            // This action arms a short-lived attribution window and returns
+            // to manual controls. It does NOT itself record a correction;
+            // the existing Media3 gateway must ACK a manual action first.
+            OutlinedButton(
+                onClick = onCorrectManually,
+                modifier = Modifier.fillMaxWidth().heightIn(min = actionSize)
+                    .then(voiceActionFocusOutline()),
+            ) { Text(stringResource(R.string.i12_voice_correct_manually)) }
         }
         val exitLabel = when {
             confirming != null -> stringResource(R.string.i11_artist_confirm_cancel)

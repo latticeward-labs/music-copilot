@@ -6,6 +6,7 @@ import android.os.Build
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -60,6 +61,7 @@ import com.latticeward.musiccopilot.core.application.voice.VoicePttAdmissionPoli
 import com.latticeward.musiccopilot.core.application.voice.VoicePttAvailability
 import com.latticeward.musiccopilot.voice.api.VoiceCancelReason
 import com.latticeward.musiccopilot.voice.api.VoiceOrigin
+import com.latticeward.musiccopilot.quality.api.VoiceManualCorrectionCategory
 import com.latticeward.musiccopilot.voice.api.VoiceSessionCoordinator
 import com.latticeward.musiccopilot.voice.api.VoiceSessionState
 import com.latticeward.musiccopilot.core.result.AppResult
@@ -73,6 +75,12 @@ import com.latticeward.musiccopilot.core.application.voice.CloudSpeechGateDecisi
 import com.latticeward.musiccopilot.core.application.voice.VoicePrivacyDiagnosticsPolicy
 import com.latticeward.musiccopilot.core.application.voice.LocalVoiceDiagnostic
 import com.latticeward.musiccopilot.data.api.CloudSpeechConsent
+import com.latticeward.musiccopilot.core.application.privacy.LocalPrivacyClearSelection
+import com.latticeward.musiccopilot.core.application.privacy.LocalPrivacyClearReport
+import com.latticeward.musiccopilot.core.application.privacy.LocalClearCategoryResult
+import com.latticeward.musiccopilot.core.application.privacy.DiagnosticsRevocationReport
+import com.latticeward.musiccopilot.core.application.privacy.ShortHistoryAvailability
+import com.latticeward.musiccopilot.feature.settings.privacy.PrivacyDiagnosticsSettingsSection
 import com.latticeward.musiccopilot.data.api.PreferencesRepository
 import com.latticeward.musiccopilot.data.api.PreferencesLoadState
 import com.latticeward.musiccopilot.app.platform.bluetooth.AndroidPairedAudioDeviceSource
@@ -149,6 +157,45 @@ fun AppNavHost(
     onDrivingMicPermissionTap: () -> Unit = {},
     onDrivingMicPermissionContinue: () -> Unit = {},
     onDrivingMicPermissionDismiss: () -> Unit = {},
+    // Coarse, source-allowlisted input from accepted user navigation only.
+    onDrivingModeEntered: (String) -> Unit = {},
+    // P08: user-initiated Exit / Android Back, never an OS lifecycle stop.
+    onDrivingModeExplicitlyExited: () -> Unit = {},
+    // Route/permission/bootstrap invalidation is an UNKNOWN abandoned
+    // session, not a clean user exit or a crash verdict.
+    onDrivingModeSystemInvalidated: () -> Unit = {},
+    // P06: user explicitly arms correction in a terminal Voice panel.
+    // Only an ACK-confirmed manual action from the same visible origin
+    // subsequently records a correction; no generic touch inference.
+    // P10: drawn, terminal label event in an authenticated visible route.
+    // Never a UI composition or a mere ACK state transition.
+    onTerminalVoiceLabelDrawn: (VoiceSessionState) -> Unit = {},
+    // P10: admitted manual Player/Driving controls only; pre-ACK elapsed
+    // is transient and never reported outside local coarse histograms.
+    onManualCommandAckLatency: (Long?) -> Unit = {},
+    onArmVoiceManualCorrection: (VoiceOrigin) -> Boolean = { false },
+    onVerifiedManualCorrection: (VoiceOrigin, VoiceManualCorrectionCategory) -> Unit = { _, _ -> },
+    onAbandonManualCorrection: () -> Unit = {},
+    // P12: app-owned deletion and denial-first consent revocation remain
+    // outside this composable. Defaults fail closed for preview/fake callers.
+    shortHistoryAvailability: ShortHistoryAvailability =
+        ShortHistoryAvailability.NOT_STORED_IN_CURRENT_BUILD,
+    onClearSelectedAppData: (
+        LocalPrivacyClearSelection, (LocalPrivacyClearReport) -> Unit
+    ) -> Unit = { selection, completed ->
+        completed(LocalPrivacyClearReport(
+            shortHistory = if (selection.shortHistory)
+                LocalClearCategoryResult.UNAVAILABLE
+                else LocalClearCategoryResult.NOT_SELECTED,
+            diagnostics = if (selection.diagnostics)
+                LocalClearCategoryResult.FAILED
+                else LocalClearCategoryResult.NOT_SELECTED,
+        ))
+    },
+    onRevokeDiagnosticsConsent: ((DiagnosticsRevocationReport) -> Unit) -> Unit =
+        { completed -> completed(DiagnosticsRevocationReport(false, false)) },
+    onRevokeCloudSpeechConsentWithResult: ((Boolean) -> Unit) -> Unit =
+        { completed -> completed(false) },
 ) {
     val navController = rememberNavController()
     val visibleBackStackEntry by navController.currentBackStackEntryAsState()
@@ -206,6 +253,24 @@ fun AppNavHost(
     val drivingNavigation: DrivingNavigationViewModel = viewModel(
         key = "issue9-root-driving-navigation",
     )
+    // P05 single entry ownership for Library, Full Player and explicit BT
+    // invitation acceptance. The ViewModel admits ONE inactive->active edge.
+    // No effect/composition observer and no Bluetooth reconnect broadcasts
+    // are permitted to emit this event.
+    val enterDrivingOnce: (Destination, Boolean) -> Unit = { origin, allowed ->
+        if (drivingNavigation.enterFrom(origin, allowedByAppRoute = allowed)) {
+            val source = when (origin) {
+                Destination.Library -> "home"
+                Destination.FullPlayer -> "player"
+                else -> null
+            }
+            if (source != null) {
+                try { onDrivingModeEntered(source) } catch (_: Exception) {
+                    // Quality is strictly best-effort, not navigation authority.
+                }
+            }
+        }
+    }
     var manualFallback by rememberSaveable { mutableStateOf(false) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -242,7 +307,13 @@ fun AppNavHost(
             ) voiceSessionCoordinator.cancel(VoiceCancelReason.OriginInvalidated)
             if (drivingMicPermissionStage != VoicePracticeStage.Idle)
                 onDrivingMicPermissionDismiss()
+            val hadActiveDrivingSession = drivingNavigation.state.active
             drivingNavigation.clearForSystemBoundary()
+            if (hadActiveDrivingSession) {
+                try { onDrivingModeSystemInvalidated() } catch (_: Exception) {
+                    // A diagnostic cannot change permission/navigation safety.
+                }
+            }
         }
     }
     val target = when {
@@ -260,6 +331,56 @@ fun AppNavHost(
         searchOpen && actualRoute == BootstrapRoute.HomeLibrary ->
             Destination.Search
         else -> Destination.Library
+    }
+    // P06: a UI playback command is NOT automatically a correction. A
+    // successful Media3 ACK is offered only to an explicitly armed ticket
+    // when its original surface remains visible and permission-safe.
+    SideEffect {
+        playerModel.onVerifiedManualAckLatency = { elapsedMs ->
+            val displayed = visibleBackStackEntry?.destination?.route
+            val visibleEligible = actualRoute == BootstrapRoute.HomeLibrary &&
+                permission == PermissionStatus.Granted &&
+                !settingsOpen && !replayingEducation &&
+                (target == Destination.FullPlayer && playerOpen &&
+                    displayed == Destination.FullPlayer.route ||
+                 target == Destination.Driving && drivingNavigation.state.active &&
+                    mediaRequestUi.outcome == MediaPermissionOutcome.None &&
+                    displayed == Destination.Driving.route)
+            if (visibleEligible) {
+                try { onManualCommandAckLatency(elapsedMs) }
+                catch (_: Exception) { /* optional Quality only */ }
+            }
+        }
+        playerModel.onVerifiedManualAction = { category ->
+            try {
+                val currentRoute = visibleBackStackEntry?.destination?.route
+                when {
+                    target == Destination.FullPlayer &&
+                        currentRoute == Destination.FullPlayer.route &&
+                        playerOpen && actualRoute == BootstrapRoute.HomeLibrary &&
+                        permission == PermissionStatus.Granted &&
+                        !settingsOpen && !replayingEducation ->
+                        onVerifiedManualCorrection(VoiceOrigin.Player, category)
+                    target == Destination.Driving &&
+                        currentRoute == Destination.Driving.route &&
+                        drivingNavigation.state.active &&
+                        actualRoute == BootstrapRoute.HomeLibrary &&
+                        permission == PermissionStatus.Granted &&
+                        mediaRequestUi.outcome == MediaPermissionOutcome.None &&
+                        !settingsOpen && !replayingEducation ->
+                        onVerifiedManualCorrection(VoiceOrigin.Driving, category)
+                    else -> onAbandonManualCorrection()
+                }
+            } catch (_: Exception) {
+                // Optional diagnostic observation cannot affect an ACK.
+            }
+        }
+    }
+    DisposableEffect(playerModel) {
+        onDispose {
+            playerModel.onVerifiedManualAction = null
+            playerModel.onVerifiedManualAckLatency = null
+        }
     }
     // An app/system-origin navigation away from Full Player must never leave
     // its PTT generation alive or its rationale attached to an unrelated route.
@@ -362,7 +483,7 @@ fun AppNavHost(
             // Identical P03 in-app user-origin entry; never play, toggle
             // pause, change route, request mic, start another Activity or
             // jump into Driving from a background Bluetooth broadcast.
-            drivingNavigation.enterFrom(origin, allowedByAppRoute = true)
+            enterDrivingOnce(origin, true)
             bluetoothSuggestionModel.accepted()
         } else bluetoothSuggestionModel.invalidate()
     }
@@ -482,9 +603,9 @@ fun AppNavHost(
                 onOpenPlayer = { playerOpen = true },
                 onTogglePlayback = playerModel::togglePlayPause,
                 onEnterDriving = {
-                    drivingNavigation.enterFrom(
+                    enterDrivingOnce(
                         Destination.Library,
-                        allowedByAppRoute = actualRoute == BootstrapRoute.HomeLibrary &&
+                        actualRoute == BootstrapRoute.HomeLibrary &&
                             permission == PermissionStatus.Granted &&
                             mediaRequestUi.outcome == MediaPermissionOutcome.None &&
                             !settingsOpen && !searchOpen && !replayingEducation &&
@@ -571,6 +692,7 @@ fun AppNavHost(
                 )
             }
             val exitPlayer: () -> Unit = {
+                onAbandonManualCorrection()
                 dismissPlayerVoice()
                 playerOpen = false
             }
@@ -597,9 +719,9 @@ fun AppNavHost(
                                 // Finished/denied permission presentation must not
                                 // block ordinary Player -> Driving navigation.
                                 onPlayerMicPermissionDismiss()
-                                drivingNavigation.enterFrom(
+                                enterDrivingOnce(
                                     Destination.FullPlayer,
-                                    allowedByAppRoute = playerActive && playerOpen,
+                                    playerActive && playerOpen,
                                 )
                             }
                         },
@@ -613,6 +735,28 @@ fun AppNavHost(
                             voiceStartRejected = false
                         },
                         onVoiceCancel = dismissPlayerVoice,
+                        onTerminalLabelDrawn = { drawn ->
+                            val currentlyShown = visibleBackStackEntry?.destination?.route ==
+                                Destination.FullPlayer.route
+                            if (playerActive && playerOpen && currentlyShown &&
+                                permission == PermissionStatus.Granted &&
+                                !settingsOpen && !replayingEducation &&
+                                VoicePttAdmissionPolicy.owns(drawn, VoiceOrigin.Player) &&
+                                drawn == voiceSessionCoordinator?.state?.value
+                            ) onTerminalVoiceLabelDrawn(drawn)
+                        },
+                        onCorrectManually = {
+                            val latest = voiceSessionCoordinator?.state?.value
+                            val terminal = latest is VoiceSessionState.Executed ||
+                                latest is VoiceSessionState.Failed
+                            if (playerActive && terminal &&
+                                latest != null &&
+                                VoicePttAdmissionPolicy.owns(latest, VoiceOrigin.Player)
+                            ) {
+                                onArmVoiceManualCorrection(VoiceOrigin.Player)
+                                dismissPlayerVoice()
+                            }
+                        },
                         // Event-time gate: never dispatch a saved token from a
                         // dismissed/hidden Player or another Voice generation.
                         onVoiceConfirm = { token, index ->
@@ -697,12 +841,22 @@ fun AppNavHost(
             // Both Exit and Android Back have the same navigation-only result.
             // Exit never stops/pauses playback or executes a transport command.
             val exitDriving: () -> Unit = {
+                onAbandonManualCorrection()
                 if (voiceSessionCoordinator != null &&
                     DrivingVoiceHandoffPolicy.shouldCancelOnExit(voiceSessionCoordinator.state.value)
                 ) voiceSessionCoordinator.cancel(VoiceCancelReason.DrivingExit)
                 onDrivingMicPermissionDismiss()
                 voiceStartRejected = false
+                val wasActiveDriving = drivingNavigation.state.active
                 val origin = drivingNavigation.exit()
+                // The navigation owner has now made its one real active ->
+                // inactive transition. Only an explicit user Exit/Back
+                // callback is eligible to close the P08 telemetry session.
+                if (wasActiveDriving) {
+                    try { onDrivingModeExplicitlyExited() } catch (_: Exception) {
+                        // Never alter route/Media3 on telemetry failure.
+                    }
+                }
                 // Explicitly restore the recorded, non-Driving origin, rather
                 // than trusting independently changing Player UI flags.
                 if (actualRoute == BootstrapRoute.HomeLibrary &&
@@ -750,6 +904,33 @@ fun AppNavHost(
                 voiceStartRejected = voiceStartRejected,
                 onVoicePermissionContinue = onDrivingMicPermissionContinue,
                 onVoicePermissionCancel = onDrivingMicPermissionDismiss,
+                onTerminalLabelDrawn = { drawn ->
+                    val currentlyShown = visibleBackStackEntry?.destination?.route ==
+                        Destination.Driving.route
+                    if (drivingNavigation.state.active && currentlyShown &&
+                        actualRoute == BootstrapRoute.HomeLibrary &&
+                        permission == PermissionStatus.Granted &&
+                        mediaRequestUi.outcome == MediaPermissionOutcome.None &&
+                        !settingsOpen && !replayingEducation &&
+                        VoicePttAdmissionPolicy.owns(drawn, VoiceOrigin.Driving) &&
+                        drawn == voiceSessionCoordinator?.state?.value
+                    ) onTerminalVoiceLabelDrawn(drawn)
+                },
+                onCorrectManually = {
+                    val latest = voiceSessionCoordinator?.state?.value
+                    val terminal = latest is VoiceSessionState.Executed ||
+                        latest is VoiceSessionState.Failed
+                    if (drivingNavigation.state.active &&
+                        target == Destination.Driving &&
+                        permission == PermissionStatus.Granted &&
+                        terminal && latest != null &&
+                        VoicePttAdmissionPolicy.owns(latest, VoiceOrigin.Driving)
+                    ) {
+                        onArmVoiceManualCorrection(VoiceOrigin.Driving)
+                        voiceSessionCoordinator?.cancel(VoiceCancelReason.UserBack)
+                        voiceStartRejected = false
+                    }
+                },
                 onVoiceCancel = {
                     if (voiceSessionCoordinator != null &&
                         DrivingVoiceHandoffPolicy.shouldCancelOnExit(
@@ -819,6 +1000,8 @@ fun AppNavHost(
             )
         }
         composable(Destination.Settings.route) {
+            var cloudSaving by remember { mutableStateOf(false) }
+            var cloudSaveResult by remember { mutableStateOf<Boolean?>(null) }
             BackHandler {
                 bluetoothModel.dismiss()
                 settingsOpen = false
@@ -907,12 +1090,43 @@ fun AppNavHost(
                         Text(stringResource(R.string.p10_remote_gate_unexpected))
                     }
                     OutlinedButton(
-                        onClick = onRevokeCloudSpeechConsent,
+                        enabled = !cloudSaving,
+                        onClick = {
+                            cloudSaving = true
+                            cloudSaveResult = null
+                            onRevokeCloudSpeechConsentWithResult { saved ->
+                                cloudSaving = false
+                                cloudSaveResult = saved
+                            }
+                        },
                         modifier = Modifier.padding(top = MusicSpacing.smDp)
                             .heightIn(min = MusicSize.touchTargetMinDp),
                     ) {
                         Text(stringResource(R.string.p10_revoke_cloud_consent))
                     }
+                    if (cloudSaving) {
+                        Text(stringResource(R.string.i12_privacy_cloud_revoke_saving))
+                    }
+                    cloudSaveResult?.let { saved ->
+                        Text(
+                            stringResource(
+                                if (saved) R.string.i12_privacy_cloud_revoke_success
+                                else R.string.i12_privacy_cloud_revoke_failed
+                            ),
+                            modifier = Modifier.padding(top = MusicSpacing.smDp),
+                        )
+                    }
+                    // Issue #12 P12: WF-10/UF-12 local clear, separate
+                    // non-audio diagnostics consent, and truthful retention.
+                    // Existing cloud consent is separately handled above.
+                    PrivacyDiagnosticsSettingsSection(
+                        diagnosticsConsent = storedBluetoothPreferences.diagnosticsConsent,
+                        preferencesReady = bluetoothStorageState == PreferencesLoadState.Ready,
+                        microphoneGranted = microphoneGranted,
+                        shortHistoryAvailability = shortHistoryAvailability,
+                        onClearSelected = onClearSelectedAppData,
+                        onRevokeDiagnostics = onRevokeDiagnosticsConsent,
+                    )
                 },
             )
         }
